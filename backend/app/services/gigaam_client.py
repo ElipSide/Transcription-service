@@ -118,7 +118,10 @@ async def stream_recognize(file_path: Path):
             ws_url, max_size=None, ssl=ssl_ctx,
             open_timeout=60, ping_interval=20, ping_timeout=60,
         ) as ws:
-            await ws.send(json.dumps({"filename": file_path.name}))
+            await ws.send(json.dumps({
+                "filename": file_path.name,
+                "diarize": settings.gigaam_diarize,
+            }))
             with open(file_path, "rb") as f:
                 while True:
                     chunk = await asyncio.to_thread(f.read, _UPLOAD_CHUNK)

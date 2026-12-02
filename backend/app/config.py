@@ -47,6 +47,10 @@ class Settings(BaseSettings):
     gigaam_base_url: str = "https://109.202.9.107:8443/asr"
     gigaam_ws_url: str = "wss://109.202.9.107:8443/asr"
     gigaam_verify_ssl: bool = False  # self-signed cert -> skip verification
+    # False -> сервису уходит "diarize": false: файл транскрибируется целиком
+    # через longform (VAD + GigaAM на GPU, в разы быстрее), одним спикером.
+    # True -> полный пайплайн с pyannote-диаризацией (она на CPU и медленная).
+    gigaam_diarize: bool = True
     gigaam_health_timeout: float = 6.0
     # No WS frame (status/segment) for this long during recognition -> consider
     # the task stuck, re-queue the job. Diarization of long files can be silent
