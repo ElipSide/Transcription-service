@@ -6,6 +6,7 @@ see ASR_ENGINE) -> store result -> (optional) DeepSeek report -> PDFs -> done.
 import asyncio
 import logging
 import subprocess
+import time
 import uuid
 from pathlib import Path
 
@@ -36,6 +37,13 @@ _inflight: set[uuid.UUID] = set()
 # task per file; without this they'd all normalize at once. The rest simply wait
 # their turn, which is what the user sees as "В очереди".
 _slots = asyncio.Semaphore(max(1, settings.max_concurrent_jobs))
+
+# A recognition-service CUDA OOM usually means the shared GPU (voice-bot host)
+# is busy, not that the file is bad. Park such jobs and retry once after a
+# cooldown; a second OOM fails the job for real. Forgotten on backend restart,
+# which only allows one extra retry cycle.
+_OOM_RETRY_COOLDOWN_S = 120
+_oom_hold: dict[uuid.UUID, float] = {}
 
 
 def _user_dir(user_id: uuid.UUID) -> Path:
@@ -267,6 +275,12 @@ async def _recognize_diar(
     return result_text, result_segments, diarization_error
 
 
+def _is_gpu_oom(error: str | None) -> bool:
+    """Recognition service failed with CUDA OOM — transient (shared GPU is
+    busy), unlike a genuinely broken file."""
+    return bool(error) and "out of memory" in error.lower()
+
+
 async def _recognize_gigaam(
     db: AsyncSession, job: Job, wav_path: Path
 ) -> tuple[str | None, list | None, str | None] | None:
@@ -305,8 +319,27 @@ async def _recognize_gigaam(
                 )
                 return None
             if upd.status == "failed":
-                await _set(db, job, status=JobStatus.failed,
-                           error=upd.error or "Ошибка распознавания")
+                err = upd.error or "Ошибка распознавания"
+                if _is_gpu_oom(err):
+                    if job.id in _oom_hold:
+                        # Second OOM in a row — the card really can't fit this
+                        # file right now; surface the error instead of looping.
+                        _oom_hold.pop(job.id, None)
+                        await _set(db, job, status=JobStatus.failed, error=err)
+                        return None
+                    logger.warning(
+                        "GigaAM GPU OOM on job %s -> parked, one retry in %ss",
+                        job.id, _OOM_RETRY_COOLDOWN_S,
+                    )
+                    _oom_hold[job.id] = time.time() + _OOM_RETRY_COOLDOWN_S
+                    await _set(
+                        db, job, status=JobStatus.waiting, progress=0, error=None,
+                        stage_message="Сервису распознавания не хватило памяти GPU "
+                                      "(карта занята параллельной нагрузкой) — задача "
+                                      "вернётся в очередь и будет повторена автоматически.",
+                    )
+                    return None
+                await _set(db, job, status=JobStatus.failed, error=err)
                 return None
             if upd.status == "completed":
                 result_text = upd.result_text or ""
@@ -325,6 +358,7 @@ async def _recognize_gigaam(
         except OSError as e:
             logger.warning("Could not remove temp wav %s: %s", wav_path, e)
 
+    _oom_hold.pop(job.id, None)
     return result_text, result_segments, None
 
 
@@ -431,9 +465,13 @@ async def _dispatch_pending(asr_ok: bool) -> int:
         pending = [(j.id, bool(j.stored_path), bool(j.result_text)) for j in rows]
 
     started = 0
+    now = time.time()
     for job_id, has_audio, has_text in pending:
         if job_id in _inflight:
             continue
+        hold_until = _oom_hold.get(job_id)
+        if hold_until is not None and now < hold_until:
+            continue  # parked after a GPU OOM, cooldown not over yet
         if has_audio:
             if asr_ok:
                 asyncio.create_task(process_job(job_id))
