@@ -8,9 +8,8 @@ from fastapi.middleware.cors import CORSMiddleware
 from .config import settings
 from .database import init_db
 from .routers import auth, jobs
-from .services import diar_client
 from .services.cleanup import cleanup_loop
-from .services.processor import retry_waiting_loop
+from .services.processor import _asr_engine, retry_waiting_loop
 
 logging.basicConfig(
     level=logging.INFO,
@@ -21,9 +20,9 @@ logging.basicConfig(
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     await init_db()
-    # Prime the availability flag and start the DiarService reconciler, which
-    # flushes the "waiting" queue once the service becomes reachable again.
-    await diar_client.refresh_health()
+    # Prime the availability flag and start the recognition-service reconciler,
+    # which flushes the "waiting" queue once the service becomes reachable again.
+    await _asr_engine().refresh_health()
     tasks = [
         asyncio.create_task(retry_waiting_loop()),
         asyncio.create_task(cleanup_loop()),
@@ -56,5 +55,5 @@ async def health() -> dict:
 
 @app.get("/api/diar/status")
 async def diar_status() -> dict:
-    """Cached DiarService availability for the browser status banner."""
-    return {"available": diar_client.is_available()}
+    """Cached availability of the active recognition engine (browser banner)."""
+    return {"available": _asr_engine().is_available()}

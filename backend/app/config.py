@@ -36,6 +36,23 @@ class Settings(BaseSettings):
     # queue (DiarService itself processes one at a time anyway).
     max_concurrent_jobs: int = 2
 
+    # Which recognition engine jobs run on: "diar" (whisper.cpp + NeMo behind
+    # DiarService) or "gigaam" (GigaAM v3 + pyannote in the voice-bot stack —
+    # Russian only, models already live in GPU on the same host).
+    asr_engine: str = "diar"
+
+    # GigaAM engine (ASR-сервис голосового бота на 109.202.9.107). Direct port
+    # 16389 is firewalled; reach it through the same 8443 nginx as DiarService
+    # (location /asr/ -> 127.0.0.1:16389, see README).
+    gigaam_base_url: str = "https://109.202.9.107:8443/asr"
+    gigaam_ws_url: str = "wss://109.202.9.107:8443/asr"
+    gigaam_verify_ssl: bool = False  # self-signed cert -> skip verification
+    gigaam_health_timeout: float = 6.0
+    # No WS frame (status/segment) for this long during recognition -> consider
+    # the task stuck, re-queue the job. Diarization of long files can be silent
+    # for minutes, so keep this generous.
+    gigaam_idle_timeout: int = 900
+
     # DeepSeek
     deepseek_api_key: str = ""
     deepseek_base_url: str = "https://api.deepseek.com"

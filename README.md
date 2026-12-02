@@ -92,12 +92,48 @@ uvicorn app.main:app --host 0.0.0.0 --port 8000
 ```
 Swagger доступен на `http://localhost:8000/docs`.
 
+### Движки распознавания
+
+`ASR_ENGINE` выбирает, куда бэкенд отправляет файлы:
+
+| | `diar` (по умолчанию) | `gigaam` |
+|---|---|---|
+| Модели | whisper.cpp large-v3 + NeMo MSDD | GigaAM v3 + pyannote 3.1 |
+| Языки | мультиязычный | **только русский** |
+| Где | DiarService, nginx `/diaraudio` на 8443 | ASR-сервис голосового бота (тот же хост 109.202.9.107) |
+| Протокол | POST `/upload` → WS `/ws/status/{id}` | WS `/ws/transcribe_file` (загрузка + прогресс по сегментам) |
+
+Оба движка дают одинаковый результат в БД: сегменты `{speaker, start_ms, end_ms, text}`.
+Очередь, пере-постановка при недоступности и live-прогресс работают одинаково.
+
+Чтобы включить `gigaam`, нужен сетевой путь до него: прямой порт `16389` закрыт
+фаерволом, поэтому на хосте 109.202.9.107 в nginx (тот же server-блок, что слушает
+8443 и проксирует `/diaraudio`) добавляется location:
+
+```nginx
+location /asr/ {
+    proxy_pass http://127.0.0.1:16389/;
+    proxy_http_version 1.1;
+    proxy_set_header Upgrade $http_upgrade;      # WebSocket (/ws/transcribe_file)
+    proxy_set_header Connection "upgrade";
+    proxy_set_header Host $host;
+    proxy_read_timeout 3600s;                    # длинные файлы (час ≈ 40 мин обработки)
+    proxy_send_timeout 3600s;
+}
+```
+
+Затем в `.env` прода: `ASR_ENGINE=gigaam` (и `docker-compose up -d --build`).
+Важно: GigaAM-сервис обслуживает живые звонки голосового бота — он делит GPU с
+ними, поэтому `MAX_CONCURRENT_JOBS` держать небольшим (1–2).
+
 ### Ключевые переменные `.env`
 | Переменная | Назначение |
 |---|---|
 | `DATABASE_URL` | строка подключения к PostgreSQL (asyncpg) |
 | `SECRET_KEY` | секрет для подписи JWT (сгенерировать!) |
 | `DIAR_BASE_URL` / `DIAR_WS_URL` | адрес DiarService (HTTP и WS) |
+| `ASR_ENGINE` | движок распознавания: `diar` (по умолчанию) или `gigaam` |
+| `GIGAAM_BASE_URL` / `GIGAAM_WS_URL` | адрес GigaAM-движка (HTTP и WS) |
 | `DEEPSEEK_API_KEY` | ключ DeepSeek для отчётов |
 | `MAX_FILE_SIZE` | лимит размера файла (байт), по умолчанию 2 ГБ |
 | `CORS_ORIGINS` | разрешённые origin фронтенда |

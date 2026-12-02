@@ -1,7 +1,7 @@
 """Background orchestration of a transcription job.
 
-Pipeline:  ffmpeg normalize -> DiarService upload -> stream status ->
-store result -> (optional) DeepSeek report -> generate PDFs -> done.
+Pipeline:  ffmpeg normalize -> recognition engine (DiarService or GigaAM,
+see ASR_ENGINE) -> store result -> (optional) DeepSeek report -> PDFs -> done.
 """
 import asyncio
 import logging
@@ -15,11 +15,18 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from ..config import settings
 from ..database import AsyncSessionLocal
 from ..models import Job, JobMode, JobStatus
-from . import diar_client, progress_hub
+from . import diar_client, gigaam_client, progress_hub
 from .deepseek import report_generator
 from .pdf import html_to_pdf, markdown_to_pdf, segments_to_pdf, text_to_pdf
 
 logger = logging.getLogger("transcribe.processor")
+
+
+def _asr_engine():
+    """Recognition backend selected by ASR_ENGINE: diar | gigaam."""
+    if settings.asr_engine == "gigaam":
+        return gigaam_client
+    return diar_client
 
 # Jobs currently being processed in this event loop. Guards against the same
 # job being dispatched twice (e.g. by upload_complete and the retry loop).
@@ -126,10 +133,14 @@ async def _run(db: AsyncSession, job: Job) -> None:
         await _set(db, job, status=JobStatus.failed, error="Исходный файл не найден")
         return
 
-    # 0) DiarService reachable? If not, park the job as "waiting" (no ffmpeg work
-    #    wasted) — the reconciler loop re-dispatches it once the service is back.
-    if not await diar_client.refresh_health():
-        logger.info("DiarService unavailable -> job %s parked as waiting", job.id)
+    engine = _asr_engine()
+
+    # 0) Recognition service reachable? If not, park the job as "waiting" (no
+    #    ffmpeg work wasted) — the reconciler loop re-dispatches it once the
+    #    service is back.
+    if not await engine.refresh_health():
+        logger.info("ASR engine %s unavailable -> job %s parked as waiting",
+                    settings.asr_engine, job.id)
         await _set(
             db, job, status=JobStatus.waiting, progress=0, error=None,
             stage_message="Сервис распознавания недоступен — задача ждёт в очереди "
@@ -150,14 +161,48 @@ async def _run(db: AsyncSession, job: Job) -> None:
                    error=f"Не удалось обработать файл (ffmpeg): {stderr}")
         return
 
-    # 2) upload to DiarService
+    # 2-3) recognize via the configured engine; returns the result tuple or
+    #      None when a terminal/waiting state has already been set on the job.
+    if engine is gigaam_client:
+        outcome = await _recognize_gigaam(db, job, wav_path)
+    else:
+        outcome = await _recognize_diar(db, job, wav_path)
+    if outcome is None:
+        return
+    result_text, result_segments, diarization_error = outcome
+
+    if result_text is None:
+        await _set(db, job, status=JobStatus.failed, error="Пустой результат распознавания")
+        return
+
+    note: str | None = None
+    if diarization_error:
+        note = (
+            "Разделение по спикерам недоступно — все реплики отнесены к одному "
+            f"говорящему. Техническая причина: {diarization_error}"
+        )
+        logger.warning("Job %s diarization degraded: %s", job.id, diarization_error)
+
+    await _set(db, job, progress=90, stage_message="Сохранение результата…",
+               result_text=result_text, result_segments=result_segments,
+               diarization_note=note)
+
+    await _finalize(db, job, result_text, result_segments, work_dir)
+
+
+async def _recognize_diar(
+    db: AsyncSession, job: Job, wav_path: Path
+) -> tuple[str | None, list | None, str | None] | None:
+    """DiarService engine: upload -> WS status stream. Returns None when the
+    job has already been moved to a terminal/waiting state."""
+    # upload to DiarService
     await _set(db, job, progress=5, stage_message="Отправка в сервис распознавания…")
     try:
         task_id = await diar_client.upload(wav_path)
     except diar_client.DiarUploadError as e:
         # Meaningful HTTP rejection (e.g. 413 too large) -> a real failure.
         await _set(db, job, status=JobStatus.failed, error=str(e))
-        return
+        return None
     except Exception as e:  # noqa: BLE001 — 5xx/gateway (DiarUnavailableError) or transport drop
         logger.warning("Upload to DiarService unavailable, re-queuing job %s: %s", job.id, e)
         diar_client._available = False  # reflect immediately in the status banner
@@ -166,7 +211,7 @@ async def _run(db: AsyncSession, job: Job) -> None:
             stage_message="Сервис распознавания недоступен — задача ждёт в очереди "
                           "и начнётся автоматически, как только сервис вернётся.",
         )
-        return
+        return None
     # The normalized copy exists only to be uploaded; drop it now instead of
     # letting a 16 kHz WAV pile up per job. Re-runs re-create it from the source.
     try:
@@ -176,7 +221,7 @@ async def _run(db: AsyncSession, job: Job) -> None:
 
     await _set(db, job, diar_task_id=task_id, stage_message="В очереди на распознавание…")
 
-    # 3) stream status
+    # stream status
     result_text: str | None = None
     result_segments: list | None = None
     diarization_error: str | None = None
@@ -201,13 +246,13 @@ async def _run(db: AsyncSession, job: Job) -> None:
                     stage_message="Сервис распознавания не отвечает — задача вернулась "
                                   "в очередь и будет повторена автоматически.",
                 )
-                return
+                return None
             if upd.diarization_error:
                 diarization_error = upd.diarization_error
             if upd.status == "failed":
                 await _set(db, job, status=JobStatus.failed,
                            error=upd.error or "Ошибка распознавания")
-                return
+                return None
             if upd.status == "completed":
                 result_text = upd.result_text or ""
                 result_segments = upd.result_segments
@@ -219,23 +264,68 @@ async def _run(db: AsyncSession, job: Job) -> None:
     finally:
         await agen.aclose()
 
-    if result_text is None:
-        await _set(db, job, status=JobStatus.failed, error="Пустой результат распознавания")
-        return
+    return result_text, result_segments, diarization_error
 
-    note: str | None = None
-    if diarization_error:
-        note = (
-            "Разделение по спикерам недоступно — все реплики отнесены к одному "
-            f"говорящему. Техническая причина: {diarization_error}"
-        )
-        logger.warning("Job %s diarization degraded: %s", job.id, diarization_error)
 
-    await _set(db, job, progress=90, stage_message="Сохранение результата…",
-               result_text=result_text, result_segments=result_segments,
-               diarization_note=note)
+async def _recognize_gigaam(
+    db: AsyncSession, job: Job, wav_path: Path
+) -> tuple[str | None, list | None, str | None] | None:
+    """GigaAM engine: one WS connection uploads the file and streams segment
+    progress. Returns None when the job has already been moved to a
+    terminal/waiting state."""
+    await _set(db, job, progress=5, stage_message="Отправка в сервис распознавания…")
+    agen = gigaam_client.stream_recognize(wav_path)
+    idle = max(60, settings.gigaam_idle_timeout)
+    result_text: str | None = None
+    result_segments: list | None = None
+    try:
+        while True:
+            try:
+                upd = await asyncio.wait_for(agen.__anext__(), timeout=idle)
+            except StopAsyncIteration:
+                break
+            except asyncio.TimeoutError:
+                # No frame for the whole idle window (service dead mid-task).
+                # Don't hold the slot forever: re-queue like the diar engine.
+                logger.warning("GigaAM silent for %ss on job %s -> re-queue", idle, job.id)
+                gigaam_client._available = False
+                await _set(
+                    db, job, status=JobStatus.waiting, progress=0, error=None,
+                    stage_message="Сервис распознавания не отвечает — задача вернулась "
+                                  "в очередь и будет повторена автоматически.",
+                )
+                return None
+            except gigaam_client.GigaamUnavailableError as e:
+                logger.warning("GigaAM unavailable, re-queuing job %s: %s", job.id, e)
+                gigaam_client._available = False
+                await _set(
+                    db, job, status=JobStatus.waiting, progress=0, error=None,
+                    stage_message="Сервис распознавания недоступен — задача ждёт в очереди "
+                                  "и начнётся автоматически, как только сервис вернётся.",
+                )
+                return None
+            if upd.status == "failed":
+                await _set(db, job, status=JobStatus.failed,
+                           error=upd.error or "Ошибка распознавания")
+                return None
+            if upd.status == "completed":
+                result_text = upd.result_text or ""
+                result_segments = upd.result_segments
+                break
+            # processing
+            job.progress = max(job.progress, min(90, 5 + int(upd.progress * 0.85)))
+            job.stage_message = upd.message or "Распознавание…"
+            await _publish(db, job)
+    finally:
+        await agen.aclose()
+        # The normalized WAV was only needed for the upload, which is over
+        # together with the WS connection.
+        try:
+            wav_path.unlink(missing_ok=True)
+        except OSError as e:
+            logger.warning("Could not remove temp wav %s: %s", wav_path, e)
 
-    await _finalize(db, job, result_text, result_segments, work_dir)
+    return result_text, result_segments, None
 
 
 async def _finalize(
@@ -326,11 +416,11 @@ async def process_rerun(job_id: uuid.UUID) -> None:
 # Reconciler: retries jobs that are waiting on DiarService, and recovers jobs
 # orphaned by a backend restart. Started once from the app lifespan.
 # ---------------------------------------------------------------------------
-async def _dispatch_pending(diar_ok: bool) -> int:
+async def _dispatch_pending(asr_ok: bool) -> int:
     """Dispatch pending jobs that aren't already in flight.
 
-    Full jobs (with audio) need DiarService; re-runs (transcript already there,
-    no stored audio) don't, so they're recovered regardless.
+    Full jobs (with audio) need the recognition service; re-runs (transcript
+    already there, no stored audio) don't, so they're recovered regardless.
     """
     async with AsyncSessionLocal() as db:
         rows = await db.scalars(
@@ -345,7 +435,7 @@ async def _dispatch_pending(diar_ok: bool) -> int:
         if job_id in _inflight:
             continue
         if has_audio:
-            if diar_ok:
+            if asr_ok:
                 asyncio.create_task(process_job(job_id))
                 started += 1
         elif has_text:
@@ -355,16 +445,18 @@ async def _dispatch_pending(diar_ok: bool) -> int:
 
 
 async def retry_waiting_loop() -> None:
-    """Forever: refresh DiarService health; when it's up, flush the wait queue."""
+    """Forever: refresh the active engine's health; when it's up, flush the
+    wait queue. The interval setting is shared between engines."""
     interval = max(5, settings.diar_health_interval)
-    logger.info("DiarService reconciler started (interval=%ss)", interval)
+    logger.info("ASR reconciler started (engine=%s, interval=%ss)",
+                settings.asr_engine, interval)
     while True:
         try:
             await asyncio.sleep(interval)
-            diar_ok = await diar_client.refresh_health()
-            started = await _dispatch_pending(diar_ok)
+            asr_ok = await _asr_engine().refresh_health()
+            started = await _dispatch_pending(asr_ok)
             if started:
-                logger.info("Dispatched %d pending job(s) (diar_ok=%s)", started, diar_ok)
+                logger.info("Dispatched %d pending job(s) (asr_ok=%s)", started, asr_ok)
         except asyncio.CancelledError:
             raise
         except Exception:  # noqa: BLE001 — never let the loop die
