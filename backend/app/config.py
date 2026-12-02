@@ -48,8 +48,9 @@ class Settings(BaseSettings):
     gigaam_ws_url: str = "wss://109.202.9.107:8443/asr"
     gigaam_verify_ssl: bool = False  # self-signed cert -> skip verification
     # False -> сервису уходит "diarize": false: файл транскрибируется целиком
-    # через longform (VAD + GigaAM на GPU, в разы быстрее), одним спикером.
-    # True -> полный пайплайн с pyannote-диаризацией (она на CPU и медленная).
+    # через longform (VAD + GigaAM на GPU), одним спикером, без pyannote.
+    # True -> полный пайплайн с pyannote-диаризацией (тоже на GPU; по замерам
+    # прода весь пайплайн в ~7-17x быстрее реального времени).
     gigaam_diarize: bool = True
     gigaam_health_timeout: float = 6.0
     # No WS frame (status/segment) for this long during recognition -> consider
