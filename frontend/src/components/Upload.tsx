@@ -1,9 +1,9 @@
 import { useCallback, useRef, useState } from "react";
 import { uploadFile, uuid } from "../api";
 import type { JobMode } from "../types";
-import { MODE_LABELS } from "../types";
+import { MODE_LABELS, VISIBLE_MODES } from "../types";
 
-const MODES: JobMode[] = ["transcription", "report", "ai_extract"];
+const MODES = VISIBLE_MODES;
 const MODE_HINTS: Record<JobMode, string> = {
   transcription: "Текст со спикерами и таймкодами",
   report: "Структурированный деловой отчёт (AI)",

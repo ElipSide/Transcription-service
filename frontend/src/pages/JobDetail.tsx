@@ -2,7 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Link, useNavigate, useParams } from "react-router-dom";
 import { api, downloadPdf, openJobSocket, resultFileName } from "../api";
 import type { JobDetail, JobMode, Segment } from "../types";
-import { MODE_LABELS, STATUS_LABELS } from "../types";
+import { MODE_LABELS, STATUS_LABELS, VISIBLE_MODES } from "../types";
 import { Markdown } from "../markdown";
 import { groupSegments, initials, type SpeakerColor } from "../speakers";
 
@@ -167,7 +167,7 @@ function RerunCard({ job }: { job: JobDetail }) {
   const nav = useNavigate();
 
   const others = (Object.keys(MODE_LABELS) as JobMode[]).filter(
-    (m) => m !== job.mode
+    (m) => m !== job.mode && VISIBLE_MODES.includes(m)
   );
 
   const run = useCallback(
@@ -185,6 +185,8 @@ function RerunCard({ job }: { job: JobDetail }) {
     },
     [job.id, nav]
   );
+
+  if (others.length === 0) return null;
 
   return (
     <div className="card">

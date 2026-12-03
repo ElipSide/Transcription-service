@@ -55,6 +55,10 @@ export const MODE_LABELS: Record<JobMode, string> = {
   ai_extract: "AI-выжимка",
 };
 
+/** Modes offered in the UI; the AI modes are hidden for now but stay
+ *  functional — existing jobs in those modes still render. */
+export const VISIBLE_MODES: JobMode[] = ["transcription"];
+
 export const STATUS_LABELS: Record<JobStatus, string> = {
   uploading: "Загрузка",
   queued: "В очереди",
